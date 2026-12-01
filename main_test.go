@@ -16,12 +16,13 @@ func TestParseFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.dbDir != "/strfry-db" || o.listen != ":9777" || o.lockFormat != 0x10001 {
+	if o.dbDir != "/strfry-db" || o.listen != ":9777" || o.lockFormat != 0x10001 || o.mutexKind != 0x90 {
 		t.Fatalf("defaults: %+v", o)
 	}
 	for _, args := range [][]string{
 		{"-reader-sample-interval=0"},
 		{"-lock-format=0x100000000"},
+		{"-lock-mutex-kind=0x100000000"},
 		{"extra"},
 		{"-log-level=loud"},
 	} {

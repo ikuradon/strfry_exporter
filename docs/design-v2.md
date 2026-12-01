@@ -3,8 +3,18 @@
 - 対象: やぶみ（yabu.me）の strfry 用 exporter（github.com/ikuradon/strfry_exporter、現行 b101b55）
 - 作成: 2026-12-02。本番（suwako）は読むだけで調べた（docker の操作・設定変更なし）。
 - 状態: D1〜D10 は推奨どおりで決定（D5 の compact と D7 は別の Item）。フェーズ 1 を実装した。
+- **前提の更新（レビュー 1 回目の後）:** relay は近く **strfry 1.1.3 のタグをソースから、今と同じ custom.Dockerfile（Debian bookworm、glibc、liblmdb 0.9.24 相当）でビルドしたもの**に替える見込み（公式の Alpine イメージは使わない）。LMDB の ABI は今と同じ。1.1.3 の `/metrics` は `nostr_client_messages_total`、`nostr_relay_messages_total`、`nostr_events_total` の 3 系列だけで、`nostr_events_total` は受け取った時点で数える。§2・§5.2・§6・§7 はこの前提で直した。適用の手順は `deploy/README.md` にある。
 - 実装で設計から変えた点:
   - `strfry_lmdb_txn_id` は counter の命名規則に合わせて **`strfry_lmdb_write_txns_total`** にした。
+  - リーダー表のメトリクスを整理した:
+    - `reader_slots_used` → `reader_slots_high_water`（high-water mark であって、今の使用数ではない）
+    - 今の占有数として `reader_slots_claimed`（PID が入っているスロット）を新しく足した
+    - `readers_active` → `reader_slots_pinning`（スナップショットを掴んでいるスロット。死んだプロセスのスロットも LMDB が掃除するまで数える）
+  - meta は 2 回続けて同じ内容が読めるまで最大 5 回読む。2 つの meta が両方とも正しくなければ失敗にする（liblmdb の `mdb_env_read_header` と同じ）。I/O エラーのときに片方の meta へ逃げることはしない。txnid が下がった値は、2 回続けて読めるまで出さない。
+  - lock.mdb について:
+    - ファイル全体を読んだあとにヘッダーを読み直し、両者の関係が正しいかを確かめる（最大 5 回）。
+    - glibc の mutex（`__kind`=0x90）と padding を確かめ、違うビルドなら `collect_success=0` にする。
+    - スナップショットの読み取りと経過時間の追跡（read と Observe）は、スクレイプとバックグラウンドのサンプリングの間で直列に行う。
   - `strfry_lmdb_freelist_depth` を追加した。
   - `strfry_lmdb_file_size_bytes` などは collector `file`、meta ページは `meta`、リーダー表は `lock` に分けた。失敗した collector のメトリクスは出さない（古い値を出し続けない）。
   - `strfry_lmdb_oldest_reader_age_seconds` は「最新の txn より遅れていると最初に観測してからの時間」。最新の txn にいるリーダーは数えない（書き込みがないときに誤って古く見えないように）。
@@ -77,17 +87,18 @@
 
 | 今の exporter | strfry `/metrics` | 判断 |
 |---|---|---|
-| `strfry_open_connections`（lsof） | `strfry_connections_current` | **strfry に寄せる。exporter からは削除。** |
-| `strfry_event_total{kind}`（DB にある件数の絶対値。scan で取得） | `nostr_events_total{kind}`（relay の再起動以降に**relay が**書いた件数の counter） | 意味が違うので厳密な重複ではない。書き込みの速さは strfry の counter で見る。kind 別の**絶対件数はやめる**（重いので。§8 の D4）。総件数は v2 のフェーズ 2 で O(1) で取る。 |
+| `strfry_open_connections`（lsof） | 1.1.3 には**なし**（master の `strfry_connections_current` は 1.1.3 に無い） | exporter からは削除（lsof には pidns と netns の共有が要るため）。接続数は当面取れない。代わりは Traefik のメトリクス（host の traefik-prometheus）か、1.1.3 以降の upstream。 |
+| `strfry_event_total{kind}`（DB にある件数の絶対値。scan で取得） | `nostr_events_total{kind}`（relay の再起動以降に**relay が受け取った**件数の counter。1.1.3 は受け取った時点で数える） | 意味が違うので重複ではない。受け取りの速さは strfry の counter で見る。kind 別の**絶対件数はやめる**（重いので。§8 の D4）。 |
 | `strfry_dbsize_total` | なし | exporter に残し、`strfry_lmdb_file_size_bytes` に改名する。 |
-| — | `nostr_client_messages_total{verb}` / `nostr_relay_messages_total{verb}` / `strfry_write_*` / `strfry_slow_client_terminations_total` / `strfry_auth_*` | strfry から直接取る（exporter は同じものを作らない）。 |
+| — | `nostr_client_messages_total{verb}` / `nostr_relay_messages_total{verb}` | strfry から直接取る（exporter は同じものを作らない）。 |
+| — | master にだけある `strfry_write_*`、`strfry_slow_client_terminations_total`、`strfry_auth_*` | **1.1.3 には無い。** writer の稼働率、reject の率、接続数は 1.1.3 では取れない。書き込みの有無は exporter の `strfry_lmdb_write_txns_total` で見る。 |
 
 strfry の `/metrics` を使うときの注意:
 
-- **relay のプロセスの中だけの値。** router（`strfry router`、別プロセス）が DB に書いた分（上流・mirror・zap からの取り込み）は `strfry_write_*` にも `nostr_events_total` にも**入らない**。全 writer をまとめた書き込みの速さは、v2 の `strfry_lmdb_txn_id`（後述）で補う。
+- **relay のプロセスの中だけの値。** router（`strfry router`、別プロセス）が受け取った分（上流・mirror・zap からの取り込み）は `nostr_events_total` に**入らない**。全 writer（relay・router・cron）をまとめた書き込みの速さは、v2 の `strfry_lmdb_write_txns_total`（後述）で見る。
 - relay が再起動すると counter は 0 に戻る（Prometheus の rate/increase は扱えるので問題ない）。
-- `nostr_events_total{kind}` は kind が何でも 1 つの系列になる（クライアント次第で 0〜65535）。**メトリクスの relabel で許可リストに絞る**（§5）。
-- `strfry_authenticated_connections_current` はバグで負の値になるので、取り込まない（drop）。
+- `nostr_events_total{kind}` は kind が何でも 1 つの系列になる（クライアント次第で 0〜65535）。**メトリクスの relabel で許可リストに絞る**（§6.2）。捨てた kind の合計は残らない。要るなら、捨てる前にローカルの recording rule で class ごとに集約する（`deploy/README.md` の任意手順）。
+- master ビルドの `strfry_authenticated_connections_current` はバグで負の値になる（1.1.3 には無いので、drop の設定は入れていない）。
 
 ---
 
@@ -179,18 +190,20 @@ strfry の `/metrics` を使うときの注意:
 | `strfry_lmdb_map_size_bytes` | gauge | — | meta の `mm_mapsize` | 同上 | 8 KiB の pread |
 | `strfry_lmdb_page_size_bytes` | gauge | — | meta の FREE_DBI `md_pad` | 同上 | 同上 |
 | `strfry_lmdb_used_bytes` | gauge | — | `(mm_last_pg+1)*psize` | 同上 | 同上 |
-| `strfry_lmdb_txn_id` | counter | — | meta の `mm_txnid`（単調増加。compact で戻る）。`rate()` で**全 writer（relay・router・cron）合計の書き込み txn/s** になる | 同上 | 同上 |
+| `strfry_lmdb_write_txns_total` | counter | — | meta の `mm_txnid`（単調増加。compact で戻る。下がった値は 2 回続けて読めるまで出さない）。`rate()` で**全 writer（relay・router・cron）合計の書き込み txn/s** になる | 同上 | 同上 |
+| `strfry_lmdb_freelist_depth` | gauge | — | FREE_DBI の `md_depth` | 同上 | 同上 |
 | `strfry_lmdb_freelist_entries` | gauge | — | FREE_DBI の `md_entries` | 同上 | 同上 |
-| `strfry_lmdb_freelist_pages` | gauge | `type`=branch\|leaf\|overflow | FREE_DBI のページ数（空き量の代わりの指標。増え続けたら肥大化） | 同上 | 同上 |
+| `strfry_lmdb_freelist_pages` | gauge | `type`=branch\|leaf\|overflow | **freelist の木そのもの**のページ数。空きページ数ではなく、空きバイト数にも換算できない。増え方の傾向を見るだけ | 同上 | 同上 |
 | `strfry_lmdb_readers_max` | gauge | — | `(size(lock.mdb)-128)/64` | 同上 | 16 KiB の pread |
-| `strfry_lmdb_reader_slots_used` | gauge | — | `mti_numreaders` | 同上 | 同上 |
-| `strfry_lmdb_readers_active` | gauge | — | txnid ≠ (u64)-1 のスロット数 | 同上 | 同上 |
-| `strfry_lmdb_oldest_reader_txn_lag` | gauge | — | 現在の txnid − 有効なリーダーの最小 txnid | 同上 | 同上 |
-| `strfry_lmdb_oldest_reader_age_seconds` | gauge | — | 5 秒ごとのサンプリングで追った、最も古いスナップショットの経過時間 | 5 秒ごと | ≈0 |
+| `strfry_lmdb_reader_slots_high_water` | gauge | — | `mti_numreaders`（これまでに使われたスロット数の最大。今の使用数ではない） | 同上 | 同上 |
+| `strfry_lmdb_reader_slots_claimed` | gauge | — | PID が入っているスロットの数。**今の占有数**はこれ（÷ readers_max） | 同上 | 同上 |
+| `strfry_lmdb_reader_slots_pinning` | gauge | — | PID と txnid が入っているスロット ＝ テーブル上で再利用を妨げる候補。プロセスが生きているかは確かめない（別の pidns なので）。死んだプロセスのスロットも、LMDB が掃除するまで数える | 同上 | 同上 |
+| `strfry_lmdb_oldest_reader_txn_lag` | gauge | — | 最後の txnid（ヘッダーを読み直した値）− pin されている最小の txnid | 同上 | 同上 |
+| `strfry_lmdb_oldest_reader_age_seconds` | gauge | — | 同じスナップショットが最新より遅れていると観測し続けた時間の最大値（最初に遅れを見たサンプルから数える。5 秒単位） | 5 秒ごと | ≈0 |
 | `strfry_lmdb_db_entries` | gauge | `db`（16 種、固定） | フェーズ 2: `mdb_stat`。`db="Event"` が**保存されている総件数** | 60 秒 | 数ページ |
 | `strfry_lmdb_db_pages` | gauge | `db`, `type` | フェーズ 2: どのインデックスが太っているか | 60 秒 | 同上 |
 | `strfry_events_oldest_created_at_seconds` / `strfry_events_newest_created_at_seconds` | gauge | — | フェーズ 2: `Event__created_at` の first/last | 60 秒 | 数ページ |
-| `strfry_exporter_collect_success` | gauge | `collector`（meta, lock, dbstat） | 最後の収集が成功したか（1/0） | 各回 | — |
+| `strfry_exporter_collect_success` | gauge | `collector`（file, meta, lock。フェーズ 2 で dbstat） | 最後の収集が成功したか（1/0）。失敗した collector の値は出さない。**欠測はこれで監視する** | 各回 | — |
 | `strfry_exporter_last_success_timestamp_seconds` | gauge | `collector` | — | 各回 | — |
 | `strfry_exporter_collect_duration_seconds` | gauge | `collector` | — | 各回 | — |
 | `strfry_exporter_build_info` | gauge | `version`, `revision`, `goversion` | — | — | — |
@@ -200,7 +213,7 @@ strfry の `/metrics` を使うときの注意:
 
 ### 5.2 strfry の /metrics から直接取るもの（新しい job "strfry-relay"）
 
-`nostr_client_messages_total{verb}`、`nostr_relay_messages_total{verb}`、`nostr_events_total{kind}`（許可リストに絞る）、`strfry_write_events_total`、`strfry_write_rejected_total`、`strfry_write_dups_total`、`strfry_write_time_microseconds_total`、`strfry_write_batch_size`、`strfry_connections_current`、`strfry_slow_client_terminations_total`、`strfry_auth_challenges_sent_total`、`strfry_auth_success_total`、`strfry_auth_failure_total`。`strfry_authenticated_connections_current` は drop する。
+strfry 1.1.3 では `nostr_client_messages_total{verb}`、`nostr_relay_messages_total{verb}`、`nostr_events_total{kind}`（受け取った時点で数える。許可リストに絞る）の 3 系列だけ。今の master ビルドにある `strfry_write_*`、`strfry_connections_current`、`strfry_auth_*` などは 1.1.3 では取れない。
 
 `up{job="strfry-relay"}` がそのまま relay が生きているかの指標になる。
 
@@ -251,42 +264,18 @@ router を Prometheus のメトリクスにしたい場合は、Loki のルー�
 
 ### 6.2 prometheus.yaml
 
-```yaml
-scrape_configs:
-  # strfry 本体（relay プロセスの中のカウンター）
-  - job_name: "strfry-relay"
-    static_configs:
-      - targets: ["strfry-relay:7777"]       # compose のサービス名。internal_network で解決できる
-    metric_relabel_configs:
-      - source_labels: [__name__]
-        regex: strfry_authenticated_connections_current   # 上流のバグで負の値になる
-        action: drop
-      # nostr_events_total は許可した kind だけ残す（RE2 には否定先読みがないので 2 段階でやる）
-      - source_labels: [__name__, kind]
-        regex: 'nostr_events_total;(0|1|3|4|5|6|7|8|16|40|41|42|1059|1111|1984|9734|9735|10000|10002|30023)'
-        target_label: __tmp_keep
-        replacement: "1"
-      - source_labels: [__name__, __tmp_keep]
-        regex: 'nostr_events_total;'
-        action: drop
-      - regex: __tmp_keep
-        action: labeldrop
+実際の差分は `deploy/prometheus.yaml.diff`。
 
-  # exporter v2（LMDB の状態）
-  - job_name: "strfry-exporter"
-    static_configs:
-      - targets: ["strfry-exporter:9777"]
-```
-
-- 今ある job "strfry-relay"（`yabu-me-strfry-relay-1:8080` = 今の exporter）は上の 2 つに置き換える。**job の意味が変わる**ので、Grafana のダッシュボードで `strfry_event_total` / `strfry_dbsize_total` / `strfry_open_connections` を使っているパネルの修正が要る（Mira と相談）。
-- kind の許可リストは叩き台。許可しなかった分の合計は `strfry_write_events_total - sum(nostr_events_total)` で出せる。
-- ephemeral（20000–29999）をまとめて「その他」として数えたいなら、Prometheus の relabel ではできない（同じラベルの組の系列が衝突する）。exporter で集約するしかない（§8 の D2 の b）。
+- job "strfry-relay" のスクレイプ先は `strfry-relay:7777`（relay 本体）。`nostr_events_total` は kind の許可リスト（0, 1, 3–8, 16, 40–42, 1059, 1111, 1984, 9734, 9735, 10000, 10002, 30023）だけを、mark してから drop する 2 段階で残す（RE2 には否定先読みがないので）。
+- job "strfry-exporter" のスクレイプ先は `strfry-exporter:9777`。
+- 今ある job "strfry-relay"（`yabu-me-strfry-relay-1:8080` = 今の exporter）の中身が変わる。Grafana のダッシュボードで `strfry_event_total` / `strfry_dbsize_total` / `strfry_open_connections` を使っているパネルの修正が要る（Mira と相談）。
+- 許可しなかった kind の合計は、スクレイプの時点で捨てるので残らない（1.1.3 には `strfry_write_events_total` が無く、差し引きでも出せない）。要るなら捨てる前に集約する。ローカルの Prometheus には全 kind を入れ、recording rule `strfry:nostr_events_by_class:rate5m{class}`（`deploy/optional/strfry-kind-rules.yaml`）で集約し、remote_write の `write_relabel_configs` で生の kind を許可リストに絞る（`deploy/README.md`）。
 
 ### 6.3 Traefik（/metrics が外から見えている問題）
 
 relay のルーター条件 `Host(yabu.me) && PathPrefix(/) && (Header(Upgrade, websocket) || Header(accept, application/nostr+json))` は、`Accept: application/nostr+json` を付けた `GET /metrics` を通してしまう。strfry は URL を Accept より先に見るので、**`curl -H 'Accept: application/nostr+json' https://yabu.me/metrics` で中身が返る**（実際に確認した）。
 
-対策案: ルールに `&& !Path(`/metrics`)` を足す（外れたリクエストは njump が 404 を返す）。
+対策（`deploy/compose.yaml.diff`）: nip05（静的 nginx）に、優先度の高いルーター `Host(yabu.me) && Path(/metrics)`（priority 1000）を足し、nginx の 404 に回す。relay のラベルは変えないので、適用で relay（と、pidns を共有する router・bot）は再起動しない。
 
 ---
 
@@ -298,16 +287,15 @@ relay のルーター条件 `Host(yabu.me) && PathPrefix(/) && (Header(Upgrade, 
 | StrfryExporterDown | `up{job="strfry-exporter"} == 0 or absent(up{job="strfry-exporter"})` | 5m | warning | 今回のように止まったまま、を拾う |
 | StrfryContainerMissing | `absent(container_start_time_seconds{container_label_com_docker_compose_service=~"strfry-router"})`（router・bot・exporter それぞれ） | 5m | critical（router）/ warning | 「止まったまま」を cAdvisor 側でも拾う |
 | StrfryRestarted | `changes(container_start_time_seconds{container_label_com_docker_compose_service=~"strfry-(relay\|router)"}[15m]) > 0` | 0m | warning（通知のみ） | クラッシュしたことを知る |
-| StrfryNoWrites | `rate(strfry_lmdb_txn_id[10m]) == 0` | 10m | critical | どの writer も書いていない（普段は約 80 txn/s） |
-| StrfryWriterSaturated | `rate(strfry_write_time_microseconds_total[5m]) / 1e6 > 0.7` | 15m | warning | writer スレッドの使用率（今は約 0.3） |
-| StrfryWriteRejectsHigh | `rate(strfry_write_rejected_total[5m]) / clamp_min(rate(strfry_write_events_total[5m]),1) > 0.2` | 15m | warning | plugin か DB の異常 |
+| StrfryNoWrites | `rate(strfry_lmdb_write_txns_total[10m]) == 0 and on() strfry_exporter_collect_success{collector="meta"} == 1` | 10m | critical | どの writer も書いていない（普段は約 80 txn/s）。exporter の欠測は下の CollectFailing で拾う |
+| StrfryNoIngest | `sum(rate(nostr_client_messages_total{verb="EVENT"}[10m])) == 0` | 15m | warning | relay がクライアントから EVENT を受け取っていない（1.1.3 で取れる 3 系列から） |
 | StrfryLongReader | `strfry_lmdb_oldest_reader_age_seconds > 600` | 5m | warning（3600 以上は critical） | 長い読み取りトランザクション → DB の肥大化 |
-| StrfryReaderSlotsHigh | `strfry_lmdb_reader_slots_used / strfry_lmdb_readers_max > 0.8` | 10m | warning | スロット枯渇の前兆 |
+| StrfryReaderSlotsHigh | `strfry_lmdb_reader_slots_claimed / strfry_lmdb_readers_max > 0.8` | 10m | warning | スロット枯渇の前兆（high-water mark ではなく、今の占有数で見る） |
 | StrfryDbGrowthFast | `deriv(strfry_lmdb_file_size_bytes[1d]) * 86400 > 5e9` | 1h | warning | 1 日 5 GB を超える成長（しきい値は実測してから決める） |
 | StrfryDiskFillPredicted | `predict_linear(node_filesystem_avail_bytes{mountpoint="/"}[6h], 7*86400) < 0` | 1h | critical | 7 日以内に / が埋まる |
-| StrfryConnectionsDropped | `strfry_connections_current < 0.3 * avg_over_time(strfry_connections_current[1h] offset 10m)` | 10m | warning | Traefik や CDN の異常（ふだんは約 1,100） |
-| StrfryExporterCollectFailing | `strfry_exporter_collect_success == 0` | 10m | warning | レイアウトの変化など |
+| StrfryExporterCollectFailing | `strfry_exporter_collect_success == 0 or absent(strfry_exporter_collect_success{collector="lock"})` | 10m | warning | **欠測の監視。** collector が失敗するとその値は出ないので、値のアラートは発火しない。レイアウトや ABI の変化（`collector="lock"`）、DB が読めない、など |
 | StrfryRouterUpstreamDown（Loki） | url ごとに、15 分で `Disconnected from\|Error connecting to` が 3 回を超え、`Connected to` が 0 回 | — | warning | 上流・下流が切れたまま |
+| （1.1.3 では作れないもの） | writer の稼働率（`strfry_write_time_microseconds_total`）、reject の率（`strfry_write_rejected_total`）、接続数の急減（`strfry_connections_current`） | — | — | 1.1.3 には無い系列。接続数は Traefik のメトリクスで代わりにできるか Mira と相談 |
 | StrfryPluginErrors（Loki） | `sum(count_over_time({container=~"yabu-me-strfry-(relay\|router)-1"} \|= "Plugin error:" [10m])) > 0` | — | warning | write policy plugin の異常と再起動 |
 
 ---

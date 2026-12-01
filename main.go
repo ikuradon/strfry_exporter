@@ -44,6 +44,7 @@ type options struct {
 	listen         string
 	sampleInterval time.Duration
 	lockFormat     uint64
+	mutexKind      uint64
 	logLevel       slog.Level
 	healthcheck    bool
 	showVersion    bool
@@ -56,6 +57,7 @@ func parseFlags(args []string) (options, error) {
 	fs.StringVar(&o.listen, "listen", ":9777", "address to serve /metrics on")
 	fs.DurationVar(&o.sampleInterval, "reader-sample-interval", 5*time.Second, "how often to sample the reader table between scrapes (resolution of strfry_lmdb_oldest_reader_age_seconds)")
 	fs.Uint64Var(&o.lockFormat, "lock-format", lmdbfile.DefaultLockFormat, "expected lock.mdb format word; reading stops if it differs")
+	fs.Uint64Var(&o.mutexKind, "lock-mutex-kind", lmdbfile.GlibcRobustSharedMutexKind, "expected glibc pthread_mutex_t __kind of lock.mdb's mutexes (checks that strfry's liblmdb was built against glibc); 0 disables the check")
 	fs.TextVar(&o.logLevel, "log-level", slog.LevelInfo, "log level (debug, info, warn, error)")
 	fs.BoolVar(&o.healthcheck, "healthcheck", false, "probe http://127.0.0.1<listen port>/healthz and exit 0 if it answers (for container healthchecks)")
 	fs.BoolVar(&o.showVersion, "version", false, "print the version and exit")
@@ -70,6 +72,9 @@ func parseFlags(args []string) (options, error) {
 	}
 	if o.lockFormat > 0xFFFFFFFF {
 		return o, errors.New("-lock-format must fit in 32 bits")
+	}
+	if o.mutexKind > 0xFFFFFFFF {
+		return o, errors.New("-lock-mutex-kind must fit in 32 bits")
 	}
 	return o, nil
 }
@@ -123,6 +128,7 @@ func run(o options, logger *slog.Logger) error {
 		return err
 	}
 	layout.Format = uint32(o.lockFormat)
+	layout.MutexKind = uint32(o.mutexKind)
 
 	exp := collector.New(collector.Config{DBDir: o.dbDir, Layout: layout, Logger: logger})
 	reg := prometheus.NewRegistry()

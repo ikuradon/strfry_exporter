@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
@@ -63,8 +64,9 @@ var lmdbMetrics = []string{
 	"strfry_lmdb_freelist_pages",
 	"strfry_lmdb_freelist_depth",
 	"strfry_lmdb_readers_max",
-	"strfry_lmdb_reader_slots_used",
-	"strfry_lmdb_readers_active",
+	"strfry_lmdb_reader_slots_high_water",
+	"strfry_lmdb_reader_slots_claimed",
+	"strfry_lmdb_reader_slots_pinning",
 	"strfry_lmdb_oldest_reader_txn_lag",
 	"strfry_lmdb_oldest_reader_age_seconds",
 	"strfry_exporter_collect_success",
@@ -91,7 +93,7 @@ strfry_lmdb_freelist_depth 1
 # HELP strfry_lmdb_freelist_entries Entries in LMDB's free-list tree (one per transaction that freed pages).
 # TYPE strfry_lmdb_freelist_entries gauge
 strfry_lmdb_freelist_entries 7
-# HELP strfry_lmdb_freelist_pages Pages of LMDB's free-list tree by page type. A proxy for the amount of free space inside data.mdb.
+# HELP strfry_lmdb_freelist_pages Pages making up LMDB's free-list tree itself, by page type. This is NOT the number of free pages and cannot be converted to free bytes; use it only as a trend of free-list growth.
 # TYPE strfry_lmdb_freelist_pages gauge
 strfry_lmdb_freelist_pages{type="branch"} 0
 strfry_lmdb_freelist_pages{type="leaf"} 1
@@ -99,21 +101,24 @@ strfry_lmdb_freelist_pages{type="overflow"} 0
 # HELP strfry_lmdb_map_size_bytes Configured LMDB map size (upper bound of the database size).
 # TYPE strfry_lmdb_map_size_bytes gauge
 strfry_lmdb_map_size_bytes 6.7108864e+07
-# HELP strfry_lmdb_oldest_reader_age_seconds How long the oldest active reader has been seen behind the last committed transaction, at the resolution of the reader sampling interval (0 if none).
+# HELP strfry_lmdb_oldest_reader_age_seconds Longest time any slot has been observed pinning the same snapshot behind the last committed transaction, measured from the first sample that saw it behind (sampling interval resolution; 0 if none).
 # TYPE strfry_lmdb_oldest_reader_age_seconds gauge
 strfry_lmdb_oldest_reader_age_seconds 0
-# HELP strfry_lmdb_oldest_reader_txn_lag Write transactions committed since the snapshot of the oldest active reader. Pages freed after that snapshot cannot be reused, so a large lag grows data.mdb.
+# HELP strfry_lmdb_oldest_reader_txn_lag Write transactions committed since the oldest snapshot pinned in the reader table. Pages freed after that snapshot cannot be reused, so a large lag grows data.mdb.
 # TYPE strfry_lmdb_oldest_reader_txn_lag gauge
 strfry_lmdb_oldest_reader_txn_lag 2
 # HELP strfry_lmdb_page_size_bytes LMDB page size.
 # TYPE strfry_lmdb_page_size_bytes gauge
 strfry_lmdb_page_size_bytes 4096
-# HELP strfry_lmdb_reader_slots_used Reader slots ever claimed since lock.mdb was initialised (high-water mark).
-# TYPE strfry_lmdb_reader_slots_used gauge
-strfry_lmdb_reader_slots_used 2
-# HELP strfry_lmdb_readers_active Reader slots currently holding a read snapshot.
-# TYPE strfry_lmdb_readers_active gauge
-strfry_lmdb_readers_active 2
+# HELP strfry_lmdb_reader_slots_claimed Reader slots currently claimed in the table (PID set). Use this over readers_max for slot occupancy. Includes slots of dead processes until liblmdb clears them.
+# TYPE strfry_lmdb_reader_slots_claimed gauge
+strfry_lmdb_reader_slots_claimed 2
+# HELP strfry_lmdb_reader_slots_high_water Highest number of reader slots ever claimed since lock.mdb was initialised (mti_numreaders). Not current use.
+# TYPE strfry_lmdb_reader_slots_high_water gauge
+strfry_lmdb_reader_slots_high_water 2
+# HELP strfry_lmdb_reader_slots_pinning Reader slots in the table that pin a snapshot (PID and transaction ID set): candidates that block page reuse. Process liveness is not checked.
+# TYPE strfry_lmdb_reader_slots_pinning gauge
+strfry_lmdb_reader_slots_pinning 2
 # HELP strfry_lmdb_readers_max Reader slots in lock.mdb (maxreaders).
 # TYPE strfry_lmdb_readers_max gauge
 strfry_lmdb_readers_max 126
@@ -131,7 +136,7 @@ strfry_lmdb_write_txns_total 35
 	// The same reader still behind 30s later: its age shows.
 	clock.t = clock.t.Add(30 * time.Second)
 	want2 := `
-# HELP strfry_lmdb_oldest_reader_age_seconds How long the oldest active reader has been seen behind the last committed transaction, at the resolution of the reader sampling interval (0 if none).
+# HELP strfry_lmdb_oldest_reader_age_seconds Longest time any slot has been observed pinning the same snapshot behind the last committed transaction, measured from the first sample that saw it behind (sampling interval resolution; 0 if none).
 # TYPE strfry_lmdb_oldest_reader_age_seconds gauge
 strfry_lmdb_oldest_reader_age_seconds 30
 `
@@ -230,4 +235,53 @@ func TestReaderTracker(t *testing.T) {
 	if len(tr.behind) != 1 {
 		t.Fatalf("tracker keeps %d keys, want 1", len(tr.behind))
 	}
+}
+
+func TestMetaTxnNeverGoesBack(t *testing.T) {
+	s := newMetaSource("unused")
+	for i, step := range []struct {
+		txn    uint64
+		wantOK bool
+	}{
+		{100, true},
+		{120, true},
+		{90, false}, // glitch: not served
+		{121, true}, // back to normal
+		{5, false},  // compaction?
+		{5, true},   // seen twice: accepted
+		{6, true},
+	} {
+		if err := s.checkMonotonic(step.txn); (err == nil) != step.wantOK {
+			t.Fatalf("step %d (txn %d): err %v, want ok=%v", i, step.txn, err, step.wantOK)
+		}
+	}
+}
+
+func TestDeadSlotKeepsAging(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(0, 0)}
+	tr := NewReaderTracker(clock.now)
+	dead := lmdbfile.Reader{Slot: 9, PID: 4_000_000, TID: 1, TxnID: 10}
+	for i := range 4 {
+		clock.t = clock.t.Add(time.Minute)
+		got := tr.Observe(lmdbfile.ReaderTable{TxnID: 1000 + uint64(i), Readers: []lmdbfile.Reader{dead}})
+		if want := time.Duration(i) * time.Minute; got != want {
+			t.Fatalf("sample %d: age %v, want %v", i, got, want)
+		}
+	}
+}
+
+// Scrapes and the background sampler run concurrently; with -race this
+// checks that read+Observe is serialised.
+func TestConcurrentSampleAndScrape(t *testing.T) {
+	reg, e := newRegistry(t, copyFixture(t, "lagging"), &fakeClock{t: time.Unix(1, 0)})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.SampleReaders(ctx, time.Millisecond); close(done) }()
+	for range 50 {
+		if _, err := reg.Gather(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	<-done
 }

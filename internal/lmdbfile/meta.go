@@ -14,6 +14,7 @@
 package lmdbfile
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -36,8 +37,9 @@ const (
 	dbRecordSize   = 48   // MDB_db
 	metaSize       = 136  // MDB_meta: magic version address mapsize dbs[2] last_pg txnid
 
-	minPageSize = 512
-	maxPageSize = 1 << 16
+	minPageSize  = 512
+	maxPageSize  = 1 << 16
+	maxTreeDepth = 64 // far beyond any real B-tree; just a sanity bound
 )
 
 var le = binary.LittleEndian
@@ -73,7 +75,7 @@ func (m Meta) UsedBytes() uint64 {
 	return (m.LastPage + 1) * uint64(m.PageSize)
 }
 
-// ReadMetaFile reads the newest valid meta page of a data.mdb file.
+// ReadMetaFile reads the newest meta page of a data.mdb file (see ReadMeta).
 func ReadMetaFile(path string) (Meta, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -83,53 +85,78 @@ func ReadMetaFile(path string) (Meta, error) {
 	return ReadMeta(f)
 }
 
-// ReadMeta reads the newest valid meta page from r (the content of data.mdb).
+// MetaReadAttempts bounds how often ReadMeta reads the meta pages while
+// looking for two identical consecutive reads.
+const MetaReadAttempts = 5
+
+// ErrUnstable means the meta pages kept changing between reads (a writer
+// committed in between every time), so no consistent value was found.
+var ErrUnstable = errors.New("lmdbfile: meta pages changed between reads")
+
+// ReadMeta reads the newest meta page from r (the content of data.mdb).
 //
-// Like mdb_env_pick_meta, it picks the meta page with the higher transaction
-// ID. A torn or otherwise invalid meta page is skipped as long as the other
-// one is valid.
+// Rules, in order:
+//
+//   - Both meta pages are read, then read again; the result is used only when
+//     the two reads are byte-for-byte identical. Otherwise it reads again, up to
+//     MetaReadAttempts reads, and then fails with ErrUnstable. This keeps a
+//     commit landing in the middle of a read from mixing two states.
+//   - Any I/O error fails the whole read. There is no fallback to the other
+//     page: that could return an older transaction ID and make the
+//     write-transaction counter go backwards.
+//   - Both meta pages must be valid, as liblmdb's mdb_env_read_header requires
+//     when it opens an environment. There is no fallback to a single valid
+//     page either.
+//   - Of the two, the page with the higher transaction ID is used, as in
+//     mdb_env_pick_meta.
 func ReadMeta(r io.ReaderAt) (Meta, error) {
-	m0, err0 := readMetaAt(r, 0, 0)
-
-	// The page size is only known from a meta page. Meta page 1 starts one
-	// page in; if meta 0 is unreadable, try the plausible sizes.
-	sizes := []uint32{4096, 8192, 16384, 32768, 65536, 2048, 1024, 512}
-	if err0 == nil {
-		sizes = []uint32{m0.PageSize}
-	}
-	var (
-		m1   Meta
-		err1 = ErrNoValidMeta
-	)
-	for _, ps := range sizes {
-		if m1, err1 = readMetaAt(r, int64(ps), ps); err1 == nil {
-			m1.Index = 1
-			break
+	var prev []byte
+	for range MetaReadAttempts {
+		raw, err := readMetaPages(r)
+		if err != nil {
+			return Meta{}, err
 		}
+		if prev != nil && bytes.Equal(prev, raw) {
+			return pickMeta(raw)
+		}
+		prev = raw
 	}
-
-	switch {
-	case err0 != nil && err1 != nil:
-		return Meta{}, fmt.Errorf("%w: meta0: %v; meta1: %v", ErrNoValidMeta, err0, err1)
-	case err0 != nil:
-		return m1, nil
-	case err1 != nil:
-		return m0, nil
-	case m1.TxnID > m0.TxnID:
-		return m1, nil
-	default:
-		return m0, nil
-	}
+	return Meta{}, ErrUnstable
 }
 
-// readMetaAt parses the meta page starting at off. If wantPageSize is not
-// zero the page must declare that page size.
-func readMetaAt(r io.ReaderAt, off int64, wantPageSize uint32) (Meta, error) {
-	buf := make([]byte, pageHeaderSize+metaSize)
-	if _, err := r.ReadAt(buf, off); err != nil {
-		return Meta{}, fmt.Errorf("read at %d: %w", off, err)
+const metaBytes = pageHeaderSize + metaSize
+
+// readMetaPages returns the header+meta bytes of both meta pages, back to
+// back. The page size comes from meta page 0.
+func readMetaPages(r io.ReaderAt) ([]byte, error) {
+	raw := make([]byte, 2*metaBytes)
+	if _, err := r.ReadAt(raw[:metaBytes], 0); err != nil {
+		return nil, fmt.Errorf("lmdbfile: read meta page 0: %w", err)
 	}
-	return parseMetaPage(buf, uint64(off), wantPageSize)
+	m0, err := parseMetaPage(raw[:metaBytes], 0, 0)
+	if err != nil {
+		return nil, fmt.Errorf("%w: meta page 0: %v", ErrNoValidMeta, err)
+	}
+	if _, err := r.ReadAt(raw[metaBytes:], int64(m0.PageSize)); err != nil {
+		return nil, fmt.Errorf("lmdbfile: read meta page 1: %w", err)
+	}
+	return raw, nil
+}
+
+func pickMeta(raw []byte) (Meta, error) {
+	m0, err := parseMetaPage(raw[:metaBytes], 0, 0)
+	if err != nil {
+		return Meta{}, fmt.Errorf("%w: meta page 0: %v", ErrNoValidMeta, err)
+	}
+	m1, err := parseMetaPage(raw[metaBytes:], uint64(m0.PageSize), m0.PageSize)
+	if err != nil {
+		return Meta{}, fmt.Errorf("%w: meta page 1: %v", ErrNoValidMeta, err)
+	}
+	if m1.TxnID > m0.TxnID {
+		m1.Index = 1
+		return m1, nil
+	}
+	return m0, nil
 }
 
 func parseMetaPage(buf []byte, off uint64, wantPageSize uint32) (Meta, error) {
@@ -161,11 +188,25 @@ func parseMetaPage(buf []byte, off uint64, wantPageSize uint32) (Meta, error) {
 	if wantPageSize != 0 && m.PageSize != wantPageSize {
 		return Meta{}, fmt.Errorf("page size %d, expected %d", m.PageSize, wantPageSize)
 	}
-	if pgno := le.Uint64(buf[0:8]); pgno*uint64(m.PageSize) != off {
+	if pgno := le.Uint64(buf[0:8]); off%uint64(m.PageSize) != 0 || pgno != off/uint64(m.PageSize) {
 		return Meta{}, fmt.Errorf("page number %d does not match offset %d", pgno, off)
 	}
-	if m.LastPage < 1 {
-		return Meta{}, fmt.Errorf("implausible last page %d", m.LastPage)
+	// Meta pages 0 and 1 always exist. Everything in use must fit in the map,
+	// without overflowing 64 bits on the way.
+	psize := uint64(m.PageSize)
+	if m.LastPage < 1 || m.LastPage >= m.MapSize/psize {
+		return Meta{}, fmt.Errorf("last page %d outside a map of %d pages", m.LastPage, m.MapSize/psize)
+	}
+	for _, db := range []struct {
+		name string
+		st   DBStat
+	}{{"free", m.Free}, {"main", m.Main}} {
+		total := m.LastPage + 1 // < 2^55: MapSize/psize with psize >= 512
+		b, l, o := db.st.BranchPages, db.st.LeafPages, db.st.OverflowPages
+		if b > total || l > total || o > total || b+l+o > total || db.st.Depth > maxTreeDepth {
+			return Meta{}, fmt.Errorf("implausible %s tree: depth %d, %d+%d+%d pages, last page %d",
+				db.name, db.st.Depth, db.st.BranchPages, db.st.LeafPages, db.st.OverflowPages, m.LastPage)
+		}
 	}
 	return m, nil
 }

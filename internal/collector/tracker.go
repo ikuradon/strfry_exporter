@@ -135,9 +135,7 @@ func (e *Exporter) SampleReaders(ctx context.Context, interval time.Duration) {
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for {
-		if rt, err := lmdbfile.ReadReaderTableFile(e.lock.path, e.lock.layout); err == nil {
-			e.lock.tracker.Observe(rt)
-		} else {
+		if _, _, err := e.lock.sample(); err != nil {
 			e.logger.Debug("reader sample failed", "err", err)
 		}
 		select {

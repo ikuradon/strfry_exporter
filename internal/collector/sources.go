@@ -3,7 +3,9 @@ package collector
 import (
 	"fmt"
 	"os"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -59,6 +61,10 @@ func (s *fileSource) collect() ([]prometheus.Metric, error) {
 type metaSource struct {
 	path string
 
+	mu         sync.Mutex
+	lastTxn    uint64 // last transaction ID served
+	pendingTxn uint64 // a lower ID seen once, accepted if seen again
+
 	mapSize, pageSize, used, txns, freeEntries, freePages, freeDepth *prometheus.Desc
 }
 
@@ -73,7 +79,8 @@ func newMetaSource(path string) *metaSource {
 				"by every writer (relay, router, cron). Restarts from a low value only after a compaction."),
 		freeEntries: desc("freelist_entries", "Entries in LMDB's free-list tree (one per transaction that freed pages)."),
 		freePages: desc("freelist_pages",
-			"Pages of LMDB's free-list tree by page type. A proxy for the amount of free space inside data.mdb.", "type"),
+			"Pages making up LMDB's free-list tree itself, by page type. This is NOT the number of free pages "+
+				"and cannot be converted to free bytes; use it only as a trend of free-list growth.", "type"),
 		freeDepth: desc("freelist_depth", "Depth of LMDB's free-list tree."),
 	}
 }
@@ -91,6 +98,9 @@ func (s *metaSource) collect() ([]prometheus.Metric, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkMonotonic(m.TxnID); err != nil {
+		return nil, err
+	}
 	return []prometheus.Metric{
 		gauge(s.mapSize, float64(m.MapSize)),
 		gauge(s.pageSize, float64(m.PageSize)),
@@ -104,13 +114,36 @@ func (s *metaSource) collect() ([]prometheus.Metric, error) {
 	}, nil
 }
 
+// checkMonotonic keeps strfry_lmdb_write_txns_total from going backwards
+// on a bad read. A lower transaction ID is only accepted when the next read
+// returns it again (a compaction really did reset it).
+func (s *metaSource) checkMonotonic(txn uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if txn < s.lastTxn && txn != s.pendingTxn {
+		s.pendingTxn = txn
+		return fmt.Errorf("transaction ID went back from %d to %d; not served until read again", s.lastTxn, txn)
+	}
+	s.lastTxn, s.pendingTxn = txn, 0
+	return nil
+}
+
 // lockSource: the reader table of lock.mdb.
+//
+// Every slot is taken at face value: liveness of the PIDs (in strfry's PID
+// namespace, not ours) is not checked and nothing is cleaned up. A slot of a
+// dead process keeps pinning its snapshot until liblmdb clears it, so it is
+// counted like a live one.
 type lockSource struct {
 	path    string
 	layout  lmdbfile.LockLayout
 	tracker *ReaderTracker
 
-	max, used, active, lag, age *prometheus.Desc
+	// mu serialises read+Observe between scrapes and the background
+	// sampler, so the tracker never sees an older table after a newer one.
+	mu sync.Mutex
+
+	max, highWater, claimed, pinning, lag, age *prometheus.Desc
 }
 
 func newLockSource(path string, layout lmdbfile.LockLayout, tracker *ReaderTracker) *lockSource {
@@ -119,35 +152,52 @@ func newLockSource(path string, layout lmdbfile.LockLayout, tracker *ReaderTrack
 		layout:  layout,
 		tracker: tracker,
 		max:     desc("readers_max", "Reader slots in lock.mdb (maxreaders)."),
-		used:    desc("reader_slots_used", "Reader slots ever claimed since lock.mdb was initialised (high-water mark)."),
-		active:  desc("readers_active", "Reader slots currently holding a read snapshot."),
+		highWater: desc("reader_slots_high_water",
+			"Highest number of reader slots ever claimed since lock.mdb was initialised (mti_numreaders). Not current use."),
+		claimed: desc("reader_slots_claimed",
+			"Reader slots currently claimed in the table (PID set). Use this over readers_max for slot occupancy. "+
+				"Includes slots of dead processes until liblmdb clears them."),
+		pinning: desc("reader_slots_pinning",
+			"Reader slots in the table that pin a snapshot (PID and transaction ID set): candidates that block page reuse. "+
+				"Process liveness is not checked."),
 		lag: desc("oldest_reader_txn_lag",
-			"Write transactions committed since the snapshot of the oldest active reader. "+
+			"Write transactions committed since the oldest snapshot pinned in the reader table. "+
 				"Pages freed after that snapshot cannot be reused, so a large lag grows data.mdb."),
 		age: desc("oldest_reader_age_seconds",
-			"How long the oldest active reader has been seen behind the last committed transaction, "+
-				"at the resolution of the reader sampling interval (0 if none)."),
+			"Longest time any slot has been observed pinning the same snapshot behind the last committed transaction, "+
+				"measured from the first sample that saw it behind (sampling interval resolution; 0 if none)."),
 	}
 }
 
 func (s *lockSource) name() string { return "lock" }
 
 func (s *lockSource) describe(ch chan<- *prometheus.Desc) {
-	for _, d := range []*prometheus.Desc{s.max, s.used, s.active, s.lag, s.age} {
+	for _, d := range []*prometheus.Desc{s.max, s.highWater, s.claimed, s.pinning, s.lag, s.age} {
 		ch <- d
 	}
 }
 
-func (s *lockSource) collect() ([]prometheus.Metric, error) {
+// sample reads the reader table and feeds the tracker, under s.mu.
+func (s *lockSource) sample() (lmdbfile.ReaderTable, time.Duration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	t, err := lmdbfile.ReadReaderTableFile(s.path, s.layout)
+	if err != nil {
+		return t, 0, err
+	}
+	return t, s.tracker.Observe(t), nil
+}
+
+func (s *lockSource) collect() ([]prometheus.Metric, error) {
+	t, age, err := s.sample()
 	if err != nil {
 		return nil, err
 	}
-	age := s.tracker.Observe(t)
 	return []prometheus.Metric{
 		gauge(s.max, float64(t.MaxReaders)),
-		gauge(s.used, float64(t.NumReaders)),
-		gauge(s.active, float64(t.ActiveCount())),
+		gauge(s.highWater, float64(t.NumReaders)),
+		gauge(s.claimed, float64(t.Claimed())),
+		gauge(s.pinning, float64(t.ActiveCount())),
 		gauge(s.lag, float64(t.OldestLag())),
 		gauge(s.age, age.Seconds()),
 	}, nil

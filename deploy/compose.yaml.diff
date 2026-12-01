@@ -1,15 +1,6 @@
 --- a/compose.yaml
 +++ b/compose.yaml
-@@ -49,7 +49,7 @@
-     labels:
-       traefik.enable: "true"
-       traefik.http.services.strfry.loadbalancer.server.port: "7777"
--      traefik.http.routers.strfry.rule: "Host(`yabu.me`) && PathPrefix(`/`) && (Header(`Upgrade`, `websocket`) || Header(`accept`, `application/nostr+json`))"
-+      traefik.http.routers.strfry.rule: "Host(`yabu.me`) && PathPrefix(`/`) && !Path(`/metrics`) && (Header(`Upgrade`, `websocket`) || Header(`accept`, `application/nostr+json`))"
-       traefik.http.routers.strfry.priority: 100
-       traefik.http.routers.strfry.tls.certresolver: "resolver"
-       traefik.http.routers.strfry.tls.domains[0].main: "yabu.me"
-@@ -94,31 +94,24 @@
+@@ -94,31 +94,25 @@
        "application.type": "worker"
  
    strfry-exporter:
@@ -17,6 +8,7 @@
 +    # strfry_exporter v2: reads data.mdb's meta pages and lock.mdb's reader
 +    # table from a read-only mount. Shares no PID/network namespace with the
 +    # relay (and has no depends_on), so relay restarts do not take it down.
++    # Assumes strfry's liblmdb is Debian/glibc (see deploy/README.md).
 +    image: local/strfry-exporter:v2
      build:
 -      context: ../repos/strfry
@@ -54,3 +46,19 @@
  
    strfry-bot:
      image: local/strfry:custom
+@@ -223,6 +217,15 @@
+       "traefik.http.routers.yabu-me-nip05.tls.certresolver": "resolver"
+       "traefik.http.routers.yabu-me-nip05.tls.domains[0].main": "yabu.me"
+       "traefik.http.routers.yabu-me-nip05.tls.domains[0].sans": "*.yabu.me"
++      # Keep strfry's /metrics off the internet: Traefik sends /metrics to this
++      # static nginx (404) instead of the relay. Lives here, not on the relay,
++      # so applying it does not restart the relay.
++      "traefik.http.routers.yabu-me-strfry-metrics-block.rule": "Host(`yabu.me`) && Path(`/metrics`)"
++      "traefik.http.routers.yabu-me-strfry-metrics-block.priority": "1000"
++      "traefik.http.routers.yabu-me-strfry-metrics-block.service": "yabu-me-nip05"
++      "traefik.http.routers.yabu-me-strfry-metrics-block.tls.certresolver": "resolver"
++      "traefik.http.routers.yabu-me-strfry-metrics-block.tls.domains[0].main": "yabu.me"
++      "traefik.http.routers.yabu-me-strfry-metrics-block.tls.domains[0].sans": "*.yabu.me"
+ 
+   njump:
+     # image: ghcr.io/fiatjaf/njump:v0.1.0
