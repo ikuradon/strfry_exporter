@@ -1,0 +1,19 @@
+# Optional: keep a total of every kind, grouped by NIP-01 class, before the
+# per-kind series are thrown away. Use together with the changes described in
+# deploy/README.md ("kind の合計も残したい場合"): the scrape keeps all kinds,
+# this rule aggregates them locally, and remote_write drops the raw per-kind
+# series that are not on the allow-list, so Mimir only gets bounded cardinality.
+groups:
+  - name: strfry-kinds
+    interval: 30s
+    rules:
+      - record: strfry:nostr_events_by_class:rate5m
+        expr: |
+          sum by (class) (
+            label_replace(label_replace(label_replace(label_replace(
+              rate(nostr_events_total[5m]),
+              "class", "regular", "kind", ".*"),
+              "class", "replaceable", "kind", "0|3|1[0-9]{4}"),
+              "class", "ephemeral", "kind", "2[0-9]{4}"),
+              "class", "addressable", "kind", "3[0-9]{4}")
+          )

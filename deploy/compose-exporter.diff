@@ -1,0 +1,48 @@
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -94,31 +94,25 @@
+       "application.type": "worker"
+ 
+   strfry-exporter:
+-    image: local/strfry:custom
++    # strfry_exporter v2: reads data.mdb's meta pages and lock.mdb's reader
++    # table from a read-only mount. Shares no PID/network namespace with the
++    # relay (and has no depends_on), so relay restarts do not take it down.
++    # Assumes strfry's liblmdb is Debian/glibc (see deploy/README.md).
++    image: local/strfry-exporter:v2
+     build:
+-      context: ../repos/strfry
+-      dockerfile: custom.Dockerfile
++      context: ../repos/strfry_exporter
+     restart: always
+-    entrypoint: "/strfry_exporter/strfry_exporter"
++    command: ["-db-dir=/strfry-db", "-listen=:9777"]
++    read_only: true
+     volumes:
+       - type: bind
+-        source: ./config/strfry/strfry.conf
+-        target: /etc/strfry.conf
+-        read_only: true
+-      - type: bind
+         source: ./data/strfry/database/
+-        target: /app/strfry-db/
+-      - type: bind
+-        source: ../repos/strfry_exporter/
+-        target: /strfry_exporter/
+-    depends_on:
+-      - strfry-relay
+-    pid: service:strfry-relay
+-    ulimits:
+-      nofile:
+-        soft: 1048576
+-        hard: 1048576
+-    network_mode: service:strfry-relay
++        target: /strfry-db/
++        read_only: true
++    networks:
++      - internal_network
++    mem_limit: 128m
++    cpus: 0.25
+ 
+   strfry-bot:
+     image: local/strfry:custom

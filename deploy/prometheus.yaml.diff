@@ -1,0 +1,37 @@
+--- a/config/prometheus/prometheus.yaml
++++ b/config/prometheus/prometheus.yaml
+@@ -9,9 +9,33 @@
+     static_configs:
+       - targets: ["localhost:9090"]
+ 
++  # strfry itself, inside the relay process. On strfry 1.1.3 this is only
++  # nostr_client_messages_total, nostr_relay_messages_total and
++  # nostr_events_total (counted at ingest). up{job="strfry-relay"} is the
++  # relay's liveness. Not reachable from outside: the relay's Traefik rule
++  # excludes Path(`/metrics`).
+   - job_name: "strfry-relay"
+     static_configs:
+-      - targets: ["yabu-me-strfry-relay-1:8080"]
++      - targets: ["strfry-relay:7777"]
++    metric_relabel_configs:
++      # nostr_events_total gets one series per kind any client sends
++      # (0-65535). Keep an allow-list and drop the rest; their total is NOT
++      # kept (see deploy/README.md for the recording-rule variant if needed).
++      # RE2 has no negative look-ahead, hence mark-then-drop.
++      - source_labels: [__name__, kind]
++        regex: "nostr_events_total;(0|1|3|4|5|6|7|8|16|40|41|42|1059|1111|1984|9734|9735|10000|10002|30023)"
++        target_label: __tmp_keep_kind
++        replacement: "1"
++      - source_labels: [__name__, __tmp_keep_kind]
++        regex: "nostr_events_total;"
++        action: drop
++      - regex: __tmp_keep_kind
++        action: labeldrop
++
++  # strfry_exporter v2 (LMDB file size, free-list, write txns, reader table).
++  - job_name: "strfry-exporter"
++    static_configs:
++      - targets: ["strfry-exporter:9777"]
+ 
+   - job_name: "ntfy"
+     static_configs:
