@@ -1,0 +1,35 @@
+{
+  "active_readers": 0,
+  "data_file_size": 1597440,
+  "last_page": 389,
+  "last_txn_id": 35,
+  "lmdb_version": "0.9.24",
+  "map_size": 67108864,
+  "max_readers": 126,
+  "mdb_stat": {
+    "free_branch": 0,
+    "free_depth": 1,
+    "free_entries": 7,
+    "free_leaf": 1,
+    "free_overflow": 0,
+    "free_pages": 113,
+    "last_page": 389,
+    "last_txn_id": 35,
+    "map_size": 67108864,
+    "max_readers": 126,
+    "page_size": 4096,
+    "raw": "Environment Info\n  Map address: (nil)\n  Map size: 67108864\n  Page size: 4096\n  Max pages: 16384\n  Number of pages used: 390\n  Last transaction ID: 35\n  Max readers: 126\n  Number of readers used: 0\nFreelist Status\n  Tree depth: 1\n  Branch pages: 0\n  Leaf pages: 1\n  Overflow pages: 0\n  Entries: 7\n  Free pages: 113\nStatus of Main DB\n  Tree depth: 1\n  Branch pages: 0\n  Leaf pages: 1\n  Overflow pages: 0\n  Entries: 5\n"
+  },
+  "num_readers": 2,
+  "page_size": 4096,
+  "readers": [
+    {
+      "pid": 449,
+      "txnid": null
+    },
+    {
+      "pid": 449,
+      "txnid": null
+    }
+  ]
+}

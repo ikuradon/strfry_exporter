@@ -1,0 +1,38 @@
+--- a/config/prometheus/prometheus.yaml
++++ b/config/prometheus/prometheus.yaml
+@@ -9,9 +9,34 @@
+     static_configs:
+       - targets: ["localhost:9090"]
+ 
++  # strfry itself (counters inside the relay process). up{job="strfry-relay"}
++  # is the relay's liveness. Not exposed outside: see the Traefik rule.
+   - job_name: "strfry-relay"
+     static_configs:
+-      - targets: ["yabu-me-strfry-relay-1:8080"]
++      - targets: ["strfry-relay:7777"]
++    metric_relabel_configs:
++      # Upstream bug: decremented for every closed connection, goes negative.
++      - source_labels: [__name__]
++        regex: strfry_authenticated_connections_current
++        action: drop
++      # nostr_events_total gets one series per kind any client sends
++      # (0-65535). Keep an allow-list; the rest is
++      # strfry_write_events_total - sum(nostr_events_total).
++      # RE2 has no negative look-ahead, hence mark-then-drop.
++      - source_labels: [__name__, kind]
++        regex: "nostr_events_total;(0|1|3|4|5|6|7|8|16|40|41|42|1059|1111|1984|9734|9735|10000|10002|30023)"
++        target_label: __tmp_keep_kind
++        replacement: "1"
++      - source_labels: [__name__, __tmp_keep_kind]
++        regex: "nostr_events_total;"
++        action: drop
++      - regex: __tmp_keep_kind
++        action: labeldrop
++
++  # strfry_exporter v2 (LMDB file size, free-list, write txns, reader table).
++  - job_name: "strfry-exporter"
++    static_configs:
++      - targets: ["strfry-exporter:9777"]
+ 
+   - job_name: "ntfy"
+     static_configs:
