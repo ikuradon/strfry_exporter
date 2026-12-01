@@ -10,7 +10,11 @@
     - `reader_slots_used` → `reader_slots_high_water`（high-water mark であって、今の使用数ではない）
     - 今の占有数として `reader_slots_claimed`（PID が入っているスロット）を新しく足した
     - `readers_active` → `reader_slots_pinning`（スナップショットを掴んでいるスロット。死んだプロセスのスロットも LMDB が掃除するまで数える）
-  - meta は 2 回続けて同じ内容が読めるまで最大 5 回読む。2 つの meta が両方とも正しくなければ失敗にする（liblmdb の `mdb_env_read_header` と同じ）。I/O エラーのときに片方の meta へ逃げることはしない。txnid が下がった値は、2 回続けて読めるまで出さない。
+  - meta は 2 回続けて同じ内容が読めるまで最大 5 回読む。2 つの meta が両方とも正しくなければ失敗にする（liblmdb の `mdb_env_read_header` と同じ）。I/O エラーのときに片方の meta へ逃げることはしない。
+  - txnid の逆行の扱い:
+    - data.mdb の device と inode が変わった（compact した DB に入れ替えた）ときは、その値をすぐに受け入れる。
+    - 同じファイルで txnid が下がった値は、3 回続けて読めるまで出さない。
+    - 「まだ値がない」状態は別のフラグで持つので、txnid の 0 も正しく扱える。
   - lock.mdb について:
     - ファイル全体を読んだあとにヘッダーを読み直し、両者の関係が正しいかを確かめる（最大 5 回）。
     - glibc の mutex（`__kind`=0x90）と padding を確かめ、違うビルドなら `collect_success=0` にする。
@@ -190,7 +194,7 @@ strfry の `/metrics` を使うときの注意:
 | `strfry_lmdb_map_size_bytes` | gauge | — | meta の `mm_mapsize` | 同上 | 8 KiB の pread |
 | `strfry_lmdb_page_size_bytes` | gauge | — | meta の FREE_DBI `md_pad` | 同上 | 同上 |
 | `strfry_lmdb_used_bytes` | gauge | — | `(mm_last_pg+1)*psize` | 同上 | 同上 |
-| `strfry_lmdb_write_txns_total` | counter | — | meta の `mm_txnid`（単調増加。compact で戻る。下がった値は 2 回続けて読めるまで出さない）。`rate()` で**全 writer（relay・router・cron）合計の書き込み txn/s** になる | 同上 | 同上 |
+| `strfry_lmdb_write_txns_total` | counter | — | meta の `mm_txnid`（単調増加。compact で戻る。data.mdb が入れ替わった（device と inode が変わった）ときはすぐに受け入れ、同じファイルで下がった値は 3 回続けて読めるまで出さない）。`rate()` で**全 writer（relay・router・cron）合計の書き込み txn/s** になる | 同上 | 同上 |
 | `strfry_lmdb_freelist_depth` | gauge | — | FREE_DBI の `md_depth` | 同上 | 同上 |
 | `strfry_lmdb_freelist_entries` | gauge | — | FREE_DBI の `md_entries` | 同上 | 同上 |
 | `strfry_lmdb_freelist_pages` | gauge | `type`=branch\|leaf\|overflow | **freelist の木そのもの**のページ数。空きページ数ではなく、空きバイト数にも換算できない。増え方の傾向を見るだけ | 同上 | 同上 |
@@ -275,7 +279,7 @@ router を Prometheus のメトリクスにしたい場合は、Loki のルー�
 
 relay のルーター条件 `Host(yabu.me) && PathPrefix(/) && (Header(Upgrade, websocket) || Header(accept, application/nostr+json))` は、`Accept: application/nostr+json` を付けた `GET /metrics` を通してしまう。strfry は URL を Accept より先に見るので、**`curl -H 'Accept: application/nostr+json' https://yabu.me/metrics` で中身が返る**（実際に確認した）。
 
-対策（`deploy/compose.yaml.diff`）: nip05（静的 nginx）に、優先度の高いルーター `Host(yabu.me) && Path(/metrics)`（priority 1000）を足し、nginx の 404 に回す。relay のラベルは変えないので、適用で relay（と、pidns を共有する router・bot）は再起動しない。
+対策（`deploy/compose-relay-metrics-block.diff`）: relay のルーターのルールに `!Path(`/metrics`)` を足す（外れたリクエストは njump に落ちて 404）。ラベルの変更なので relay の作り直しが要る。そのため、strfry 1.1.3 への入れ替えで relay を作り直すときに一緒に当てる（router・bot を止める → relay を作り直す → router・bot を作り直す。`deploy/README.md` の段階 2）。別のコンテナ（nip05 など）に遮断用のルーターを置く案は採らない。そのコンテナが止まったり作り直されたりすると遮断が外れ、relay のルーターが `/metrics` を受けてしまうため。
 
 ---
 

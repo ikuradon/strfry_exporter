@@ -61,9 +61,11 @@ func (s *fileSource) collect() ([]prometheus.Metric, error) {
 type metaSource struct {
 	path string
 
-	mu         sync.Mutex
-	lastTxn    uint64 // last transaction ID served
-	pendingTxn uint64 // a lower ID seen once, accepted if seen again
+	mu       sync.Mutex
+	haveLast bool   // false until a transaction ID has been served
+	lastFile fileID // identity of data.mdb when lastTxn was read
+	lastTxn  uint64 // last transaction ID served
+	lowerRun int    // consecutive reads of the same file below lastTxn
 
 	mapSize, pageSize, used, txns, freeEntries, freePages, freeDepth *prometheus.Desc
 }
@@ -94,11 +96,20 @@ func (s *metaSource) describe(ch chan<- *prometheus.Desc) {
 }
 
 func (s *metaSource) collect() ([]prometheus.Metric, error) {
-	m, err := lmdbfile.ReadMetaFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.checkMonotonic(m.TxnID); err != nil {
+	defer f.Close()
+	id, err := identify(f)
+	if err != nil {
+		return nil, err
+	}
+	m, err := lmdbfile.ReadMeta(f)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkMonotonic(id, m.TxnID); err != nil {
 		return nil, err
 	}
 	return []prometheus.Metric{
@@ -114,17 +125,47 @@ func (s *metaSource) collect() ([]prometheus.Metric, error) {
 	}, nil
 }
 
-// checkMonotonic keeps strfry_lmdb_write_txns_total from going backwards
-// on a bad read. A lower transaction ID is only accepted when the next read
-// returns it again (a compaction really did reset it).
-func (s *metaSource) checkMonotonic(txn uint64) error {
+// fileID identifies a file independently of its path: a compaction that
+// moves a new data.mdb into place changes it.
+type fileID struct{ dev, ino uint64 }
+
+func identify(f *os.File) (fileID, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return fileID{}, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fileID{}, fmt.Errorf("stat %s: no inode on this platform", f.Name())
+	}
+	return fileID{dev: uint64(st.Dev), ino: st.Ino}, nil
+}
+
+// lowerReadsToAccept is how many consecutive reads of the same file must
+// return a lower transaction ID before it is believed. On one file LMDB's
+// transaction ID never decreases, so this only matters when a file is
+// overwritten in place (same inode) by a different database.
+const lowerReadsToAccept = 3
+
+// checkMonotonic keeps strfry_lmdb_write_txns_total from going backwards on
+// a bad read:
+//
+//   - the first value, and any value after data.mdb was replaced (new
+//     device/inode, e.g. after a compaction), is accepted as is;
+//   - on the same file, a lower value is refused until it has been read
+//     lowerReadsToAccept times in a row (the values may differ: a live
+//     database keeps committing).
+func (s *metaSource) checkMonotonic(id fileID, txn uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if txn < s.lastTxn && txn != s.pendingTxn {
-		s.pendingTxn = txn
-		return fmt.Errorf("transaction ID went back from %d to %d; not served until read again", s.lastTxn, txn)
+	if s.haveLast && id == s.lastFile && txn < s.lastTxn {
+		s.lowerRun++
+		if s.lowerRun < lowerReadsToAccept {
+			return fmt.Errorf("transaction ID went back from %d to %d on the same file; not served until seen %d times in a row",
+				s.lastTxn, txn, lowerReadsToAccept)
+		}
 	}
-	s.lastTxn, s.pendingTxn = txn, 0
+	s.haveLast, s.lastFile, s.lastTxn, s.lowerRun = true, id, txn, 0
 	return nil
 }
 

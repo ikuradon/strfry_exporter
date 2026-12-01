@@ -1,0 +1,11 @@
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -49,7 +49,7 @@
+     labels:
+       traefik.enable: "true"
+       traefik.http.services.strfry.loadbalancer.server.port: "7777"
+-      traefik.http.routers.strfry.rule: "Host(`yabu.me`) && PathPrefix(`/`) && (Header(`Upgrade`, `websocket`) || Header(`accept`, `application/nostr+json`))"
++      traefik.http.routers.strfry.rule: "Host(`yabu.me`) && PathPrefix(`/`) && !Path(`/metrics`) && (Header(`Upgrade`, `websocket`) || Header(`accept`, `application/nostr+json`))"
+       traefik.http.routers.strfry.priority: 100
+       traefik.http.routers.strfry.tls.certresolver: "resolver"
+       traefik.http.routers.strfry.tls.domains[0].main: "yabu.me"

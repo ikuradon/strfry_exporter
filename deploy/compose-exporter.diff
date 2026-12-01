@@ -46,19 +46,3 @@
  
    strfry-bot:
      image: local/strfry:custom
-@@ -223,6 +217,15 @@
-       "traefik.http.routers.yabu-me-nip05.tls.certresolver": "resolver"
-       "traefik.http.routers.yabu-me-nip05.tls.domains[0].main": "yabu.me"
-       "traefik.http.routers.yabu-me-nip05.tls.domains[0].sans": "*.yabu.me"
-+      # Keep strfry's /metrics off the internet: Traefik sends /metrics to this
-+      # static nginx (404) instead of the relay. Lives here, not on the relay,
-+      # so applying it does not restart the relay.
-+      "traefik.http.routers.yabu-me-strfry-metrics-block.rule": "Host(`yabu.me`) && Path(`/metrics`)"
-+      "traefik.http.routers.yabu-me-strfry-metrics-block.priority": "1000"
-+      "traefik.http.routers.yabu-me-strfry-metrics-block.service": "yabu-me-nip05"
-+      "traefik.http.routers.yabu-me-strfry-metrics-block.tls.certresolver": "resolver"
-+      "traefik.http.routers.yabu-me-strfry-metrics-block.tls.domains[0].main": "yabu.me"
-+      "traefik.http.routers.yabu-me-strfry-metrics-block.tls.domains[0].sans": "*.yabu.me"
- 
-   njump:
-     # image: ghcr.io/fiatjaf/njump:v0.1.0

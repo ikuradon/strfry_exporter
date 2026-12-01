@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"os"
@@ -239,22 +240,91 @@ func TestReaderTracker(t *testing.T) {
 
 func TestMetaTxnNeverGoesBack(t *testing.T) {
 	s := newMetaSource("unused")
+	fileA, fileB := fileID{dev: 1, ino: 10}, fileID{dev: 1, ino: 11}
 	for i, step := range []struct {
+		file   fileID
 		txn    uint64
 		wantOK bool
 	}{
-		{100, true},
-		{120, true},
-		{90, false}, // glitch: not served
-		{121, true}, // back to normal
-		{5, false},  // compaction?
-		{5, true},   // seen twice: accepted
-		{6, true},
+		{fileA, 0, true}, // first value, even 0, is served
+		{fileA, 100, true},
+		{fileA, 120, true},
+		{fileA, 90, false}, // glitch: not served
+		{fileA, 121, true}, // back to normal, run reset
+		{fileA, 5, false},  // overwritten in place?
+		{fileA, 6, false},  // still lower (and still moving)
+		{fileA, 7, true},   // 3rd lower read in a row: accepted
+		{fileA, 8, true},   // and from there on
+		{fileB, 1, true},   // file replaced (compaction): accepted at once
+		{fileB, 0, false},  // same file again: lower is refused
+		{fileB, 2, true},
+		{fileA, 0, true}, // replaced back: accepted, and 0 is a real value
+		{fileA, 0, true},
 	} {
-		if err := s.checkMonotonic(step.txn); (err == nil) != step.wantOK {
-			t.Fatalf("step %d (txn %d): err %v, want ok=%v", i, step.txn, err, step.wantOK)
+		if err := s.checkMonotonic(step.file, step.txn); (err == nil) != step.wantOK {
+			t.Fatalf("step %d (%+v txn %d): err %v, want ok=%v", i, step.file, step.txn, err, step.wantOK)
 		}
 	}
+}
+
+// After a compaction the new data.mdb (new inode, low txn ID) keeps
+// committing; it must be served on the first scrape, not withheld.
+func TestMetaAfterFileReplaced(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+	dir := copyFixture(t, "lagging") // txn 35
+	reg, _ := newRegistry(t, dir, clock)
+	count := func() int {
+		n, err := testutil.GatherAndCount(reg, "strfry_lmdb_write_txns_total")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if count() != 1 {
+		t.Fatal("initial scrape: txn metric missing")
+	}
+
+	// Rewrite in place (same inode) with a lower txn: withheld at first.
+	data := filepath.Join(dir, "data.mdb")
+	lower := lowerTxnCopy(t, data, 20)
+	if err := os.WriteFile(data, lower, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if count() != 0 {
+		t.Fatal("same inode, lower txn: should be withheld")
+	}
+
+	// Replace the file (new inode), as moving a compacted DB into place does.
+	tmp := filepath.Join(dir, "data.mdb.new")
+	if err := os.WriteFile(tmp, lowerTxnCopy(t, data, 3), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, data); err != nil {
+		t.Fatal(err)
+	}
+	want := `
+# HELP strfry_lmdb_write_txns_total ID of the last committed LMDB write transaction, i.e. write transactions since the database was created, by every writer (relay, router, cron). Restarts from a low value only after a compaction.
+# TYPE strfry_lmdb_write_txns_total counter
+strfry_lmdb_write_txns_total 3
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want), "strfry_lmdb_write_txns_total"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// lowerTxnCopy returns data.mdb with both meta pages' txn IDs set to txn
+// (meta 0) and txn-1 (meta 1).
+func lowerTxnCopy(t *testing.T, path string, txn uint64) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const txnOff = 16 + 128 // page header + offset of mm_txnid in MDB_meta
+	psize := int(binary.LittleEndian.Uint32(b[16+24:]))
+	binary.LittleEndian.PutUint64(b[txnOff:], txn)
+	binary.LittleEndian.PutUint64(b[psize+txnOff:], txn-1)
+	return b
 }
 
 func TestDeadSlotKeepsAging(t *testing.T) {

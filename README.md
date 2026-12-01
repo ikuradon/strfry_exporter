@@ -20,7 +20,7 @@ and `docs/design-v2.md` for the design.
 | `strfry_lmdb_map_size_bytes` | gauge | configured map size |
 | `strfry_lmdb_page_size_bytes` | gauge | page size |
 | `strfry_lmdb_used_bytes` | gauge | `(last page + 1) * page size` (includes free pages) |
-| `strfry_lmdb_write_txns_total` | counter | last committed txn ID = write txns by every writer (relay, router, cron); a lower value is only served once read twice in a row (compaction) |
+| `strfry_lmdb_write_txns_total` | counter | last committed txn ID = write txns by every writer (relay, router, cron); after data.mdb is replaced (new device/inode, e.g. compaction) the new value is served at once; on the same file a lower value is only served after 3 consecutive lower reads |
 | `strfry_lmdb_freelist_entries` | gauge | entries of the free-list tree |
 | `strfry_lmdb_freelist_pages{type}` | gauge | branch/leaf/overflow pages of the free-list tree **itself**; not the number of free pages, not convertible to bytes; a trend only |
 | `strfry_lmdb_freelist_depth` | gauge | depth of the free-list tree |
@@ -63,9 +63,12 @@ official Alpine (musl) images are not used.
   56/64/192); `mtb_format` 0x10001; both mutexes with glibc `__kind` 0x90 (robust,
   process-shared); zero padding in the header and the slots.
 
-A lock.mdb that does not match (musl, other liblmdb, other architecture) is not
-misread: `strfry_exporter_collect_success{collector="lock"}` goes to 0 and no lock
-metrics are served.
+These properties (format word, mutex `__kind`, padding, header/slot consistency) are
+checked on every read. A mismatch that the checks detect turns into missing data:
+`strfry_exporter_collect_success{collector="lock"}` goes to 0 and no lock metrics are
+served. The checks cannot tell every ABI difference apart, though: a different build
+that happens to pass them all could be misread. Keep strfry built as above, and revisit
+these assumptions before changing how it is built.
 
 ## Consistency
 

@@ -7,8 +7,8 @@
 +  # strfry itself, inside the relay process. On strfry 1.1.3 this is only
 +  # nostr_client_messages_total, nostr_relay_messages_total and
 +  # nostr_events_total (counted at ingest). up{job="strfry-relay"} is the
-+  # relay's liveness. Not reachable from outside: see the Traefik router on
-+  # nip05.
++  # relay's liveness. Not reachable from outside: the relay's Traefik rule
++  # excludes Path(`/metrics`).
    - job_name: "strfry-relay"
      static_configs:
 -      - targets: ["yabu-me-strfry-relay-1:8080"]
